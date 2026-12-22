@@ -36,6 +36,7 @@ import json
 import base64
 import random
 import asyncio
+import threading
 import sqlite3
 import pymupdf
 from typing import Literal, Optional
@@ -62,9 +63,9 @@ if os.path.exists(".env"):
                 os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = "gemini-4-hydrogen"
-GEMINI_FALLBACK_MODEL = "gemini-3.8-flash"
-FALLBACK_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-2.5-flash"]
+GEMINI_MODEL = "gemini-helium"
+GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen"
+FALLBACK_MODELS = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 EMBEDDING_MODEL = "gemini-embedding-001"
 COLLECTION_NAME = "study_rag_collection"
 
@@ -322,8 +323,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[WARN] Koleksiyon başlatma kontrolü: {e}", flush=True)
 
-    # 2. Gemini İstemcisini başlat
-    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    # 2. Gemini İstemcisini başlat (virgülle ayrılmış çoklu key varsa ilk anahtarı al)
+    _keys = _get_gemini_api_keys()
+    gemini_client = _get_gemini_client(_keys[0], timeout_sec=30.0) if _keys else genai.Client(api_key=GEMINI_API_KEY)
 
     # 3. Diskten dökümanları ve istatistikleri yükle, Qdrant ile senkronize et
     load_storage()
@@ -1417,13 +1419,13 @@ async def chat_with_pdf(request: ChatRequest):
         client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
         contents = [types.Content(parts=[types.Part.from_text(text=prompt), image_part])] if image_part else prompt
 
-        def _call_chat(model_name: str):
-            return client.models.generate_content(
+        def _call_chat(model_name: str, active_client: genai.Client):
+            return active_client.models.generate_content(
                 model=model_name,
                 contents=contents
             )
 
-        response = await call_gemini_with_fallback(_call_chat, "Chat")
+        response = await call_gemini_with_fallback(_call_chat, "Chat", per_model_timeout=20.0)
         return ChatResponse(answer=response.text, sources=sources)
     except HTTPException:
         raise
@@ -1432,38 +1434,120 @@ async def chat_with_pdf(request: ChatRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ==========================================
+# GEMINI ÇOKLU ANAHTAR, TIMEOUT VE DEVRE KESİCİ
+# ==========================================
+_gemini_clients_cache: dict[tuple[str, int], genai.Client] = {}
+_model_cooldown_until: dict[tuple[str, int], float] = {}
+_key_cooldown_until: dict[int, float] = {}
+
+
+def _get_gemini_api_keys() -> list[str]:
+    raw_keys = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY)
+    keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+    if not keys and GEMINI_API_KEY:
+        keys = [GEMINI_API_KEY.strip()]
+    return keys
+
+
+def _get_gemini_client(api_key: str, timeout_sec: float = 25.0) -> genai.Client:
+    timeout_ms = max(5000, int(timeout_sec * 1000))
+    cache_key = (api_key, timeout_ms)
+    client = _gemini_clients_cache.get(cache_key)
+    if client is None:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+        _gemini_clients_cache[cache_key] = client
+    return client
+
+
+def _mark_pair_failure(model_name: str, key_idx: int, err: Exception) -> None:
+    err_str = str(err)
+    err_lower = err_str.lower()
+    now = time.monotonic()
+
+    if any(t in err_str for t in ("401", "403")) or any(t in err_lower for t in ("unauthenticated", "api_key_invalid", "access_token_type_unsupported")):
+        # Anahtarın kendisinde yetki hatası varsa tüm modellerde bu anahtarı geçici atla
+        _key_cooldown_until[key_idx] = now + 300.0
+    elif "404" in err_str or "not found" in err_lower or "no longer available" in err_lower or "deprecated" in err_lower:
+        # Model mevcut değil / kapatılmışsa 10 dk atla
+        _model_cooldown_until[(model_name, key_idx)] = now + 600.0
+    else:
+        # 503, 429, timeout ve diğer geçici hatalarda 2 dk soğutmaya al
+        _model_cooldown_until[(model_name, key_idx)] = now + 120.0
+
+
+def _get_model_key_candidates() -> list[tuple[str, int, str]]:
+    keys = _get_gemini_api_keys()
+    if not keys:
+        return []
+    now = time.monotonic()
+    all_pairs: list[tuple[str, int, str]] = []
+    healthy_pairs: list[tuple[str, int, str]] = []
+
+    for model_name in FALLBACK_MODELS:
+        for key_idx, api_key in enumerate(keys):
+            pair = (model_name, key_idx, api_key)
+            all_pairs.append(pair)
+            if _key_cooldown_until.get(key_idx, 0.0) <= now and _model_cooldown_until.get((model_name, key_idx), 0.0) <= now:
+                healthy_pairs.append(pair)
+
+    return healthy_pairs if healthy_pairs else all_pairs
+
+
 def format_user_friendly_ai_error(e: Exception) -> str:
     """Gemini API veya ağ hatalarını kullanıcı dostu Türkçe açıklamaya çevirir."""
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        return "Yapay zeka sunucusu belirlenen sürede yanıt vermedi (zaman aşımı). Lütfen birkaç saniye sonra tekrar deneyin."
     err_str = str(e)
     err_lower = err_str.lower()
+    if "timeout" in err_lower or "timed out" in err_lower:
+        return "Yapay zeka sunucusu belirlenen sürede yanıt vermedi (zaman aşımı). Lütfen birkaç saniye sonra tekrar deneyin."
     if "503" in err_str or "unavailable" in err_lower or "high demand" in err_lower:
         return "Google yapay zeka sunucularında anlık bir yoğunluk yaşanıyor (503). Model yanıtı tamamlayamadı. Lütfen birkaç saniye sonra tekrar deneyin."
     elif "429" in err_str or "resource_exhausted" in err_lower or "quota" in err_lower:
         return "Google API istek limitine ulaşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin."
+    elif "401" in err_str or "unauthenticated" in err_lower or "api_key_invalid" in err_lower:
+        return "Gemini API anahtarı doğrulanamadı (401). Lütfen .env dosyasındaki GEMINI_API_KEY değerini kontrol edin."
     elif "500" in err_str or "internal" in err_lower:
         return "Yapay zeka servisinde geçici bir sunucu hatası oluştu (500). Lütfen tekrar deneyin."
     else:
         return f"Yapay zeka yanıtı üretilirken geçici bir bağlantı sorunu oluştu: {err_str[:120]}"
 
 
-async def call_gemini_with_fallback(call_fn, label: str = "AI"):
-    """FALLBACK_MODELS listesini sırayla dener; biri hata verirse anında sonraki modele geçer."""
+async def call_gemini_with_fallback(call_fn, label: str = "AI", per_model_timeout: float = 22.0):
+    """FALLBACK_MODELS ve mevcut API anahtarlarını timeout + devre kesici ile sırayla dener."""
+    candidates = _get_model_key_candidates()
+    if not candidates:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY tanımlı değil.")
+
     last_err = None
-    for idx, model_name in enumerate(FALLBACK_MODELS):
+    for idx, (model_name, key_idx, api_key) in enumerate(candidates):
         try:
             if idx > 0:
-                await asyncio.sleep(0.3)
-            return await asyncio.to_thread(call_fn, model_name)
+                await asyncio.sleep(0.25)
+            client = _get_gemini_client(api_key, timeout_sec=per_model_timeout)
+            return await asyncio.wait_for(
+                asyncio.to_thread(call_fn, model_name, client),
+                timeout=per_model_timeout,
+            )
+        except asyncio.TimeoutError:
+            last_err = asyncio.TimeoutError(f"Model '{model_name}' {per_model_timeout:.0f}s içinde yanıt vermedi")
+            _mark_pair_failure(model_name, key_idx, last_err)
+            logger.warning(f"[{label}] Model '{model_name}' (key #{key_idx + 1}) zaman aşımı ({per_model_timeout:.0f}s) -> sonraki modele geçiliyor...")
         except Exception as e:
             last_err = e
-            logger.warning(f"[{label}] Model '{model_name}' hatası: {e} -> sonraki modele geçiliyor...")
+            _mark_pair_failure(model_name, key_idx, e)
+            logger.warning(f"[{label}] Model '{model_name}' (key #{key_idx + 1}) hatası: {e} -> sonraki modele geçiliyor...")
     raise HTTPException(
         status_code=503,
         detail=format_user_friendly_ai_error(last_err or Exception("503 UNAVAILABLE"))
     )
 
 
-# 3.1 Canlı Akış (Streaming SSE - Kayan Metin & Multimodal Görsel)
+# 3.1 Canlı Akış (Streaming SSE - Non-blocking Thread/Queue & Timeout)
 @app.post(
     "/chat-stream",
     tags=["Sohbet"],
@@ -1473,7 +1557,6 @@ async def call_gemini_with_fallback(call_fn, label: str = "AI"):
 async def chat_stream_with_pdf(request: ChatRequest):
     try:
         prompt, sources, image_part, direct_answer = build_chat_context_and_prompt(request)
-        client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
         contents = [types.Content(parts=[types.Part.from_text(text=prompt), image_part])] if (image_part and prompt) else prompt
     except HTTPException:
         raise
@@ -1492,40 +1575,82 @@ async def chat_stream_with_pdf(request: ChatRequest):
         # 2. İlk olarak kaynakları gönder
         yield f"data: {json.dumps({'sources': [s.model_dump() for s in sources]})}\n\n"
 
-        # 3. Gemini akışını canlı token olarak ilet (Fallback Zinciri & Akıllı Geçiş)
-        models_to_try = FALLBACK_MODELS
+        # 3. Gemini akışını event loop'u bloklamadan thread + queue ile ilet
+        candidates = _get_model_key_candidates()
+        if not candidates:
+            yield f"data: {json.dumps({'error': 'GEMINI_API_KEY tanımlı değil.', 'is_stream_interrupted': False})}\n\n"
+            yield f"data: {json.dumps({'done': True})}\n\n"
+            return
+
+        loop = asyncio.get_running_loop()
+        first_chunk_timeout = 18.0
+        next_chunk_timeout = 25.0
         stream_started = False
         last_exception = None
 
-        for idx, model_name in enumerate(models_to_try):
+        for idx, (model_name, key_idx, api_key) in enumerate(candidates):
+            if idx > 0 and not stream_started:
+                await asyncio.sleep(0.25)
+
+            queue: asyncio.Queue = asyncio.Queue()
+            stop_event = threading.Event()
+            client = _get_gemini_client(api_key, timeout_sec=next_chunk_timeout)
+
+            def _stream_worker(_client=client, _model=model_name, _q=queue, _stop=stop_event):
+                try:
+                    stream = _client.models.generate_content_stream(
+                        model=_model,
+                        contents=contents
+                    )
+                    for chunk in stream:
+                        if _stop.is_set():
+                            return
+                        if chunk.text:
+                            loop.call_soon_threadsafe(_q.put_nowait, ("chunk", chunk.text))
+                    if not _stop.is_set():
+                        loop.call_soon_threadsafe(_q.put_nowait, ("done", None))
+                except Exception as exc:
+                    if not _stop.is_set():
+                        loop.call_soon_threadsafe(_q.put_nowait, ("error", exc))
+
+            worker = threading.Thread(target=_stream_worker, daemon=True)
+            worker.start()
+
+            model_succeeded = False
             try:
-                # İkinci veya üçüncü modele geçerken kısa bir nefes al (400ms)
-                if idx > 0 and not stream_started:
-                    await asyncio.sleep(0.4)
-
-                stream = client.models.generate_content_stream(
-                    model=model_name,
-                    contents=contents
-                )
-                for chunk in stream:
-                    if chunk.text:
+                while True:
+                    wait_timeout = next_chunk_timeout if stream_started else first_chunk_timeout
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=wait_timeout)
+                    if kind == "chunk":
                         stream_started = True
-                        yield f"data: {json.dumps({'text': chunk.text})}\n\n"
+                        yield f"data: {json.dumps({'text': payload})}\n\n"
+                    elif kind == "done":
+                        if stream_started:
+                            model_succeeded = True
+                            last_exception = None
+                        else:
+                            last_exception = RuntimeError(f"Model '{model_name}' boş yanıt döndü")
+                            _mark_pair_failure(model_name, key_idx, last_exception)
+                        break
+                    elif kind == "error":
+                        last_exception = payload
+                        _mark_pair_failure(model_name, key_idx, payload)
+                        logger.warning(f"[CHAT-STREAM] Model '{model_name}' (key #{key_idx + 1}) hatası: {payload} (stream_started={stream_started})")
+                        break
+            except asyncio.TimeoutError:
+                last_exception = asyncio.TimeoutError(f"Model '{model_name}' zaman aşımına uğradı")
+                _mark_pair_failure(model_name, key_idx, last_exception)
+                logger.warning(f"[CHAT-STREAM] Model '{model_name}' (key #{key_idx + 1}) zaman aşımı (stream_started={stream_started}) -> sonraki modele geçiliyor...")
+            finally:
+                stop_event.set()
 
-                # Akış sorunsuz bitti
-                last_exception = None
+            if model_succeeded:
                 break
 
-            except Exception as e:
-                last_exception = e
-                logger.warning(f"[CHAT-STREAM] Model '{model_name}' hatası: {e} (stream_started={stream_started})")
-                # Eğer sonraki yedek model varsa, kısmi metni temizle ve bir sonraki modele geç
-                if idx < len(models_to_try) - 1:
-                    if stream_started:
-                        yield f"data: {json.dumps({'reset_text': True})}\n\n"
-                        stream_started = False
-                    continue
-                break
+            # Sonraki yedek model varsa kısmi metni sıfırla ve hemen geç
+            if idx < len(candidates) - 1 and stream_started:
+                yield f"data: {json.dumps({'reset_text': True})}\n\n"
+                stream_started = False
 
         if last_exception:
             friendly_err = format_user_friendly_ai_error(last_exception)
@@ -1654,10 +1779,8 @@ Her sorunun doğru cevabını, açıklamasını ve kaynak PDF ile sayfa numaras�
 {context_text}
 """
 
-    client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
-
-    def _call_gemini_quiz(model_name: str):
-        return client.models.generate_content(
+    def _call_gemini_quiz(model_name: str, active_client: genai.Client):
+        return active_client.models.generate_content(
             model=model_name,
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -1666,7 +1789,7 @@ Her sorunun doğru cevabını, açıklamasını ve kaynak PDF ile sayfa numaras�
             ),
         )
 
-    response = await call_gemini_with_fallback(_call_gemini_quiz, "Quiz")
+    response = await call_gemini_with_fallback(_call_gemini_quiz, "Quiz", per_model_timeout=35.0)
     return QuizListResponse.model_validate_json(response.text)
 
 
@@ -1722,10 +1845,8 @@ KURALLAR (HIZLI VE ETKİLİ ÖĞRENME İÇİN):
 {context_text}
 """
 
-    client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
-
-    def _call_gemini_flashcards(model_name: str):
-        return client.models.generate_content(
+    def _call_gemini_flashcards(model_name: str, active_client: genai.Client):
+        return active_client.models.generate_content(
             model=model_name,
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -1734,7 +1855,7 @@ KURALLAR (HIZLI VE ETKİLİ ÖĞRENME İÇİN):
             ),
         )
 
-    response = await call_gemini_with_fallback(_call_gemini_flashcards, "Flashcards")
+    response = await call_gemini_with_fallback(_call_gemini_flashcards, "Flashcards", per_model_timeout=22.0)
     return FlashcardListResponse.model_validate_json(response.text)
 
 
@@ -1817,15 +1938,13 @@ Aşağıdaki ders notlarını incele ve öğrencinin sınavdan hemen önce tek b
 {context_text}
 """
 
-    client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
-
-    def _call_gemini_cheatsheet(model_name: str):
-        return client.models.generate_content(
+    def _call_gemini_cheatsheet(model_name: str, active_client: genai.Client):
+        return active_client.models.generate_content(
             model=model_name,
             contents=prompt
         )
 
-    response = await call_gemini_with_fallback(_call_gemini_cheatsheet, "CheatSheet")
+    response = await call_gemini_with_fallback(_call_gemini_cheatsheet, "CheatSheet", per_model_timeout=30.0)
 
     return CheatSheetResponse(
         course_name=course_title,
@@ -1991,46 +2110,24 @@ Ağaç yapısı kuralları:
 {context_text}
 """
 
-    client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
-
-    async def _call_gemini_mindmap(model_name: str):
-        def _exec():
-            return client.models.generate_content(
-                model=model_name,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    response_mime_type="application/json",
-                    response_schema=MindMapResponse,
-                    temperature=0.2,
-                ),
-            )
-        return await asyncio.to_thread(_exec)
-
-    # 5. Model çağrısı & Hata Yönetimi (Tüm fallback zincirini sırayla dene)
-    mindmap_data = None
-    last_error = None
-
-    for idx, model_name in enumerate(FALLBACK_MODELS):
-        try:
-            if idx > 0:
-                await asyncio.sleep(0.3)
-            resp = await _call_gemini_mindmap(model_name)
-            raw_text = (resp.text or "").strip()
-            parsed_json = json.loads(raw_text)
-            validated_obj = MindMapResponse.model_validate(parsed_json)
-            mindmap_data = validated_obj.model_dump()
-            last_error = None
-            break
-        except Exception as e:
-            last_error = e
-            logger.warning(f"[Mindmap] Model '{model_name}' başarısız: {e} -> sonraki modele geçiliyor...")
-
-    if not mindmap_data:
-        raise HTTPException(
-            status_code=503,
-            detail=format_user_friendly_ai_error(last_error or Exception("503 UNAVAILABLE"))
+    # 5. Model çağrısı & Hata Yönetimi (Timeout + devre kesici + çoklu key rotasyonu)
+    def _call_gemini_mindmap(model_name: str, active_client: genai.Client):
+        resp = active_client.models.generate_content(
+            model=model_name,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                response_mime_type="application/json",
+                response_schema=MindMapResponse,
+                temperature=0.2,
+            ),
         )
+        raw_text = (resp.text or "").strip()
+        parsed_json = json.loads(raw_text)
+        validated_obj = MindMapResponse.model_validate(parsed_json)
+        return validated_obj.model_dump()
+
+    mindmap_data = await call_gemini_with_fallback(_call_gemini_mindmap, "Mindmap", per_model_timeout=28.0)
 
     # 6. Sayfa Doğrulama (Hallucination Guard): Bağlamda olmayan sayfaları null yap
     def _sanitize_node(node: dict):
