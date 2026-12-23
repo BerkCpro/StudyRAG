@@ -38,6 +38,10 @@ import random
 import asyncio
 import threading
 import sqlite3
+import urllib.request
+import urllib.error
+import re
+from types import SimpleNamespace
 import pymupdf
 from typing import Literal, Optional
 from contextlib import asynccontextmanager
@@ -451,11 +455,8 @@ def split_text(text: str, chunk_size: int = 1800, overlap: int = 150) -> list[st
     return chunks
 
 
-def get_embeddings(texts: list[str]) -> list[list[float]]:
+def get_embeddings(texts: list[str], max_retries: int = 6) -> list[list[float]]:
     """Metin listesini Gemini Embedding API ile vektöre çevirir (RPM Kotası Koruma, Çoklu Anahtar Desteği, Dinamik Retry-Delay ve Akıllı Önbellek)."""
-    import time
-    import re
-
     # Çoklu API anahtarı desteği (GEMINI_API_KEY virgülle ayrılmış birden fazla anahtar içerebilir)
     raw_keys = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY)
     keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
@@ -479,13 +480,13 @@ def get_embeddings(texts: list[str]) -> list[list[float]]:
         return results
 
     # 2. Önbellekte olmayanları Gemini API ile hesapla
-    max_retries = 6
     active_key_idx = 0
+    fast_mode = max_retries <= 2
 
     for attempt in range(max_retries):
         try:
             curr_key = keys[active_key_idx % len(keys)]
-            client = genai.Client(api_key=curr_key)
+            client = _get_gemini_client(curr_key, timeout_sec=10.0) if fast_mode else genai.Client(api_key=curr_key)
 
             response = client.models.embed_content(
                 model=EMBEDDING_MODEL,
@@ -1251,6 +1252,36 @@ def is_course_notes_dependent_question(raw_question: str) -> bool:
     return any(p in q for p in note_patterns)
 
 
+def _fallback_keyword_search(query_text: str, query_filter: Filter, limit: int = 8):
+    """Gemini Embedding çalışmadığında Qdrant içeriğinde anahtar kelime eşleşmesiyle en alakalı sayfaları bulur."""
+    try:
+        records, _ = qdrant_client.scroll(
+            collection_name=COLLECTION_NAME,
+            scroll_filter=query_filter,
+            limit=200,
+            with_payload=True,
+            with_vectors=False
+        )
+    except Exception as e:
+        print(f"[WARN] Keyword fallback scroll hatası: {e}", flush=True)
+        return []
+
+    if not records:
+        return []
+
+    tokens = [w for w in re.findall(r"\w+", (query_text or "").lower()) if len(w) >= 3]
+    if not tokens:
+        return records[:limit]
+
+    scored = []
+    for rec in records:
+        txt = ((rec.payload or {}).get("text") or "").lower()
+        score = sum(1 for tok in tokens if tok in txt)
+        scored.append((score, rec))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [r for _, r in scored[:limit]]
+
+
 # 3. RAG Sohbet & Özet & "Basitçe Anlat" Modu & Multimodal Görsel Desteği
 def build_chat_context_and_prompt(request: ChatRequest):
     raw_question = (request.question or "").strip()
@@ -1295,21 +1326,30 @@ def build_chat_context_and_prompt(request: ChatRequest):
             return None, [], None, direct_answer
 
     # Eğer derste döküman varsa veya kullanıcı derste PDF olmasa bile spesifik bir konu sormuşsa / görsel yüklemişse:
-    query_vector = get_embeddings([raw_question])[0]
     query_filter = build_course_filter(uid, course_name_clean, request.selected_docs)
 
-    # Genel özet ve geniş kapsam için limit 8
+    # Genel özet ve geniş kapsam için limit 8 (Gemini Embedding çökerse keyword arama devreye girer)
     search_results = []
     if has_docs:
-        try:
-            search_results = qdrant_client.query_points(
-                collection_name=COLLECTION_NAME,
-                query=query_vector,
-                query_filter=query_filter,
-                limit=8
-            ).points
-        except Exception as e:
-            print(f"[WARN] Qdrant arama: {e}", flush=True)
+        query_vector = None
+        if os.getenv("DISABLE_GEMINI", "").strip() not in ("1", "true", "yes"):
+            try:
+                query_vector = get_embeddings([raw_question], max_retries=1)[0]
+            except Exception as emb_err:
+                logger.warning(f"[CHAT] Embedding başarısız, anahtar kelime aramasına geçiliyor: {emb_err}")
+
+        if query_vector is not None:
+            try:
+                search_results = qdrant_client.query_points(
+                    collection_name=COLLECTION_NAME,
+                    query=query_vector,
+                    query_filter=query_filter,
+                    limit=8
+                ).points
+            except Exception as e:
+                print(f"[WARN] Qdrant arama: {e}", flush=True)
+        else:
+            search_results = _fallback_keyword_search(raw_question, query_filter, limit=8)
 
     context_parts = []
     sources = []
@@ -1425,7 +1465,14 @@ async def chat_with_pdf(request: ChatRequest):
                 contents=contents
             )
 
-        response = await call_gemini_with_fallback(_call_chat, "Chat", per_model_timeout=20.0)
+        response = await call_gemini_with_fallback(
+            _call_chat,
+            "Chat",
+            per_model_timeout=20.0,
+            fallback_prompt=prompt,
+            image_base64=request.image_base64,
+            image_mime_type=request.image_mime_type,
+        )
         return ChatResponse(answer=response.text, sources=sources)
     except HTTPException:
         raise
@@ -1436,10 +1483,214 @@ async def chat_with_pdf(request: ChatRequest):
 
 # ==========================================
 # GEMINI ÇOKLU ANAHTAR, TIMEOUT VE DEVRE KESİCİ
+# + HARİCİ YEDEK SAĞLAYICILAR (GROQ / OPENROUTER / OPENAI-COMPAT)
 # ==========================================
 _gemini_clients_cache: dict[tuple[str, int], genai.Client] = {}
 _model_cooldown_until: dict[tuple[str, int], float] = {}
 _key_cooldown_until: dict[int, float] = {}
+_ext_cooldown_until: dict[tuple[str, str], float] = {}
+
+
+def _is_gemini_disabled() -> bool:
+    return os.getenv("DISABLE_GEMINI", "").strip().lower() in ("1", "true", "yes")
+
+
+def _get_fallback_provider_candidates() -> list[tuple[str, str, str, str]]:
+    """GROQ_API_KEY, OPENROUTER_API_KEY veya özel OpenAI-uyumlu FALLBACK_API_* değişkenlerinden yedek aday listesi döner."""
+    candidates: list[tuple[str, str, str, str]] = []
+    now = time.monotonic()
+    all_candidates: list[tuple[str, str, str, str]] = []
+
+    groq_keys = [k.strip() for k in os.getenv("GROQ_API_KEY", "").split(",") if k.strip()]
+    groq_custom = os.getenv("GROQ_MODEL", "").strip()
+    groq_models = [groq_custom] if groq_custom else ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]
+    for gk in groq_keys:
+        for gm in groq_models:
+            all_candidates.append(("Groq", "https://api.groq.com/openai/v1/chat/completions", gk, gm))
+
+    or_keys = [k.strip() for k in os.getenv("OPENROUTER_API_KEY", "").split(",") if k.strip()]
+    or_custom = os.getenv("OPENROUTER_MODEL", "").strip()
+    or_models = [or_custom] if or_custom else ["openrouter/free", "google/gemma-4-31b-it:free"]
+    for ok in or_keys:
+        for om in or_models:
+            all_candidates.append(("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", ok, om))
+
+    fb_url = os.getenv("FALLBACK_API_URL", "").strip()
+    fb_key = os.getenv("FALLBACK_API_KEY", "").strip()
+    fb_model = os.getenv("FALLBACK_MODEL", "").strip()
+    if fb_url and fb_key and fb_model:
+        all_candidates.append(("Custom", fb_url, fb_key, fb_model))
+
+    for item in all_candidates:
+        if _ext_cooldown_until.get((item[0], item[3]), 0.0) <= now:
+            candidates.append(item)
+
+    return candidates if candidates else all_candidates
+
+
+def _extract_json_text(raw: str) -> str:
+    txt = (raw or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```$", "", txt)
+        txt = txt.strip()
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return txt[start:end + 1]
+    return txt
+
+
+def _build_openai_messages(
+    prompt: str,
+    system_instruction: Optional[str] = None,
+    response_schema=None,
+    image_base64: Optional[str] = None,
+    image_mime_type: Optional[str] = None,
+    provider_name: str = "",
+) -> list[dict]:
+    messages: list[dict] = []
+    sys_parts = []
+    if system_instruction:
+        sys_parts.append(system_instruction)
+    if response_schema is not None:
+        schema_json = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
+        sys_parts.append(
+            "ONLY return a single valid JSON object matching this JSON Schema. "
+            "No markdown fences, no commentary before or after the JSON.\n"
+            f"JSON_SCHEMA:\n{schema_json}"
+        )
+    if sys_parts:
+        messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+
+    if image_base64 and image_base64.strip() and provider_name != "Groq":
+        b64 = image_base64.strip()
+        if not b64.startswith("data:"):
+            mime = image_mime_type or "image/jpeg"
+            b64 = f"data:{mime};base64,{b64}"
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": b64}},
+            ],
+        })
+    else:
+        messages.append({"role": "user", "content": prompt})
+    return messages
+
+
+def _openai_compat_generate(
+    provider_name: str,
+    url: str,
+    api_key: str,
+    model_name: str,
+    prompt: str,
+    system_instruction: Optional[str] = None,
+    response_schema=None,
+    temperature: Optional[float] = None,
+    timeout_sec: float = 25.0,
+    image_base64: Optional[str] = None,
+    image_mime_type: Optional[str] = None,
+) -> str:
+    messages = _build_openai_messages(
+        prompt, system_instruction, response_schema, image_base64, image_mime_type, provider_name
+    )
+    body: dict = {"model": model_name, "messages": messages, "stream": False}
+    if temperature is not None:
+        body["temperature"] = temperature
+    if response_schema is not None:
+        body["response_format"] = {"type": "json_object"}
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "StudyRAG/1.0",
+    }
+    if provider_name == "OpenRouter":
+        headers["HTTP-Referer"] = "https://studyrag.onrender.com"
+        headers["X-Title"] = "StudyRAG"
+
+    def _do_post(payload_dict: dict) -> dict:
+        data_bytes = json.dumps(payload_dict).encode("utf-8")
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        result = _do_post(body)
+    except urllib.error.HTTPError as http_err:
+        if response_schema is not None and http_err.code == 400 and "response_format" in body:
+            body.pop("response_format", None)
+            result = _do_post(body)
+        else:
+            detail = ""
+            try:
+                detail = http_err.read().decode("utf-8", errors="ignore")[:240]
+            except Exception:
+                pass
+            raise RuntimeError(f"{provider_name} HTTP {http_err.code}: {detail or http_err.reason}")
+
+    choices = result.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"{provider_name} boş yanıt döndü")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    if not content.strip():
+        raise RuntimeError(f"{provider_name} boş içerik döndü")
+
+    if response_schema is not None:
+        cleaned = _extract_json_text(content)
+        response_schema.model_validate_json(cleaned)
+        return cleaned
+    return content
+
+
+def _openai_compat_stream(
+    provider_name: str,
+    url: str,
+    api_key: str,
+    model_name: str,
+    prompt: str,
+    image_base64: Optional[str],
+    image_mime_type: Optional[str],
+    timeout_sec: float,
+    stop_event: threading.Event,
+    on_chunk,
+) -> None:
+    messages = _build_openai_messages(
+        prompt, image_base64=image_base64, image_mime_type=image_mime_type, provider_name=provider_name
+    )
+    body = {"model": model_name, "messages": messages, "stream": True}
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "StudyRAG/1.0",
+    }
+    if provider_name == "OpenRouter":
+        headers["HTTP-Referer"] = "https://studyrag.onrender.com"
+        headers["X-Title"] = "StudyRAG"
+
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        for raw_line in resp:
+            if stop_event.is_set():
+                return
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                evt = json.loads(payload)
+            except Exception:
+                continue
+            choices = evt.get("choices") or []
+            if not choices:
+                continue
+            delta = (choices[0].get("delta") or {}).get("content")
+            if delta:
+                on_chunk(delta)
 
 
 def _get_gemini_api_keys() -> list[str]:
@@ -1480,6 +1731,8 @@ def _mark_pair_failure(model_name: str, key_idx: int, err: Exception) -> None:
 
 
 def _get_model_key_candidates() -> list[tuple[str, int, str]]:
+    if _is_gemini_disabled():
+        return []
     keys = _get_gemini_api_keys()
     if not keys:
         return []
@@ -1517,13 +1770,21 @@ def format_user_friendly_ai_error(e: Exception) -> str:
         return f"Yapay zeka yanıtı üretilirken geçici bir bağlantı sorunu oluştu: {err_str[:120]}"
 
 
-async def call_gemini_with_fallback(call_fn, label: str = "AI", per_model_timeout: float = 22.0):
-    """FALLBACK_MODELS ve mevcut API anahtarlarını timeout + devre kesici ile sırayla dener."""
+async def call_gemini_with_fallback(
+    call_fn,
+    label: str = "AI",
+    per_model_timeout: float = 22.0,
+    fallback_prompt: Optional[str] = None,
+    system_instruction: Optional[str] = None,
+    response_schema=None,
+    temperature: Optional[float] = None,
+    image_base64: Optional[str] = None,
+    image_mime_type: Optional[str] = None,
+):
+    """Önce Gemini modellerini (timeout + devre kesici + çoklu key), hepsi başarısız olursa Groq/OpenRouter yedeğini dener."""
     candidates = _get_model_key_candidates()
-    if not candidates:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY tanımlı değil.")
-
     last_err = None
+
     for idx, (model_name, key_idx, api_key) in enumerate(candidates):
         try:
             if idx > 0:
@@ -1541,6 +1802,40 @@ async def call_gemini_with_fallback(call_fn, label: str = "AI", per_model_timeou
             last_err = e
             _mark_pair_failure(model_name, key_idx, e)
             logger.warning(f"[{label}] Model '{model_name}' (key #{key_idx + 1}) hatası: {e} -> sonraki modele geçiliyor...")
+
+    # Harici OpenAI-uyumlu yedek sağlayıcılar (GROQ_API_KEY / OPENROUTER_API_KEY / FALLBACK_API_*)
+    if fallback_prompt:
+        ext_candidates = _get_fallback_provider_candidates()
+        for provider_name, url, api_key, model_name in ext_candidates:
+            try:
+                logger.info(f"[{label}] Harici yedek sağlayıcı deneniyor: {provider_name} ({model_name})")
+                text = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _openai_compat_generate,
+                        provider_name,
+                        url,
+                        api_key,
+                        model_name,
+                        fallback_prompt,
+                        system_instruction,
+                        response_schema,
+                        temperature,
+                        per_model_timeout,
+                        image_base64,
+                        image_mime_type,
+                    ),
+                    timeout=per_model_timeout + 2.0,
+                )
+                logger.info(f"[{label}] Harici yedek başarılı: {provider_name} ({model_name})")
+                return SimpleNamespace(text=text)
+            except Exception as ext_err:
+                last_err = ext_err
+                _ext_cooldown_until[(provider_name, model_name)] = time.monotonic() + 120.0
+                logger.warning(f"[{label}] Harici yedek {provider_name} ({model_name}) hatası: {ext_err}")
+
+    if not candidates and not (fallback_prompt and _get_fallback_provider_candidates()):
+        raise HTTPException(status_code=500, detail="Tanımlı ve aktif bir API anahtarı bulunamadı (GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY).")
+
     raise HTTPException(
         status_code=503,
         detail=format_user_friendly_ai_error(last_err or Exception("503 UNAVAILABLE"))
@@ -1575,10 +1870,11 @@ async def chat_stream_with_pdf(request: ChatRequest):
         # 2. İlk olarak kaynakları gönder
         yield f"data: {json.dumps({'sources': [s.model_dump() for s in sources]})}\n\n"
 
-        # 3. Gemini akışını event loop'u bloklamadan thread + queue ile ilet
+        # 3. Gemini akışını event loop'u bloklamadan thread + queue ile ilet (gerekirse Groq/OpenRouter yedek akışı)
         candidates = _get_model_key_candidates()
-        if not candidates:
-            yield f"data: {json.dumps({'error': 'GEMINI_API_KEY tanımlı değil.', 'is_stream_interrupted': False})}\n\n"
+        ext_candidates = _get_fallback_provider_candidates()
+        if not candidates and not ext_candidates:
+            yield f"data: {json.dumps({'error': 'Tanımlı API anahtarı bulunamadı (GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY).', 'is_stream_interrupted': False})}\n\n"
             yield f"data: {json.dumps({'done': True})}\n\n"
             return
 
@@ -1586,6 +1882,7 @@ async def chat_stream_with_pdf(request: ChatRequest):
         first_chunk_timeout = 18.0
         next_chunk_timeout = 25.0
         stream_started = False
+        model_succeeded = False
         last_exception = None
 
         for idx, (model_name, key_idx, api_key) in enumerate(candidates):
@@ -1616,7 +1913,6 @@ async def chat_stream_with_pdf(request: ChatRequest):
             worker = threading.Thread(target=_stream_worker, daemon=True)
             worker.start()
 
-            model_succeeded = False
             try:
                 while True:
                     wait_timeout = next_chunk_timeout if stream_started else first_chunk_timeout
@@ -1647,12 +1943,71 @@ async def chat_stream_with_pdf(request: ChatRequest):
             if model_succeeded:
                 break
 
-            # Sonraki yedek model varsa kısmi metni sıfırla ve hemen geç
-            if idx < len(candidates) - 1 and stream_started:
+            if stream_started and (idx < len(candidates) - 1 or ext_candidates):
                 yield f"data: {json.dumps({'reset_text': True})}\n\n"
                 stream_started = False
 
-        if last_exception:
+        # Gemini tamamen başarısız olduysa harici yedek sağlayıcıdan (Groq / OpenRouter / Custom) canlı akış
+        if not model_succeeded and ext_candidates:
+            for e_idx, (provider_name, url, api_key, model_name) in enumerate(ext_candidates):
+                queue: asyncio.Queue = asyncio.Queue()
+                stop_event = threading.Event()
+                logger.info(f"[CHAT-STREAM] Harici yedek akış deneniyor: {provider_name} ({model_name})")
+
+                def _ext_worker(_p=provider_name, _u=url, _k=api_key, _m=model_name, _q=queue, _stop=stop_event):
+                    try:
+                        _openai_compat_stream(
+                            _p, _u, _k, _m,
+                            prompt,
+                            request.image_base64,
+                            request.image_mime_type,
+                            next_chunk_timeout,
+                            _stop,
+                            lambda chunk_txt: loop.call_soon_threadsafe(_q.put_nowait, ("chunk", chunk_txt)),
+                        )
+                        if not _stop.is_set():
+                            loop.call_soon_threadsafe(_q.put_nowait, ("done", None))
+                    except Exception as exc:
+                        if not _stop.is_set():
+                            loop.call_soon_threadsafe(_q.put_nowait, ("error", exc))
+
+                worker = threading.Thread(target=_ext_worker, daemon=True)
+                worker.start()
+
+                try:
+                    while True:
+                        wait_timeout = next_chunk_timeout if stream_started else first_chunk_timeout
+                        kind, payload = await asyncio.wait_for(queue.get(), timeout=wait_timeout)
+                        if kind == "chunk":
+                            stream_started = True
+                            yield f"data: {json.dumps({'text': payload})}\n\n"
+                        elif kind == "done":
+                            if stream_started:
+                                model_succeeded = True
+                                last_exception = None
+                            else:
+                                last_exception = RuntimeError(f"{provider_name} ({model_name}) boş yanıt döndü")
+                                _ext_cooldown_until[(provider_name, model_name)] = time.monotonic() + 120.0
+                            break
+                        elif kind == "error":
+                            last_exception = payload
+                            _ext_cooldown_until[(provider_name, model_name)] = time.monotonic() + 120.0
+                            logger.warning(f"[CHAT-STREAM] Harici yedek {provider_name} ({model_name}) hatası: {payload}")
+                            break
+                except asyncio.TimeoutError:
+                    last_exception = asyncio.TimeoutError(f"{provider_name} ({model_name}) zaman aşımı")
+                    _ext_cooldown_until[(provider_name, model_name)] = time.monotonic() + 120.0
+                    logger.warning(f"[CHAT-STREAM] Harici yedek {provider_name} ({model_name}) zaman aşımı")
+                finally:
+                    stop_event.set()
+
+                if model_succeeded:
+                    break
+                if stream_started and e_idx < len(ext_candidates) - 1:
+                    yield f"data: {json.dumps({'reset_text': True})}\n\n"
+                    stream_started = False
+
+        if not model_succeeded and last_exception:
             friendly_err = format_user_friendly_ai_error(last_exception)
             logger.error(f"[CHAT-STREAM] Nihai akış hatası: {last_exception}")
             yield f"data: {json.dumps({'error': friendly_err, 'is_stream_interrupted': stream_started})}\n\n"
@@ -1789,7 +2144,13 @@ Her sorunun doğru cevabını, açıklamasını ve kaynak PDF ile sayfa numaras�
             ),
         )
 
-    response = await call_gemini_with_fallback(_call_gemini_quiz, "Quiz", per_model_timeout=35.0)
+    response = await call_gemini_with_fallback(
+        _call_gemini_quiz,
+        "Quiz",
+        per_model_timeout=35.0,
+        fallback_prompt=prompt,
+        response_schema=QuizListResponse,
+    )
     return QuizListResponse.model_validate_json(response.text)
 
 
@@ -1855,7 +2216,13 @@ KURALLAR (HIZLI VE ETKİLİ ÖĞRENME İÇİN):
             ),
         )
 
-    response = await call_gemini_with_fallback(_call_gemini_flashcards, "Flashcards", per_model_timeout=22.0)
+    response = await call_gemini_with_fallback(
+        _call_gemini_flashcards,
+        "Flashcards",
+        per_model_timeout=22.0,
+        fallback_prompt=prompt,
+        response_schema=FlashcardListResponse,
+    )
     return FlashcardListResponse.model_validate_json(response.text)
 
 
@@ -1879,20 +2246,20 @@ async def generate_cheatsheet(
     selected_docs = payload.selected_docs if payload else None
     course_filter = build_course_filter(uid, target_course, selected_docs)
 
-    # Formül, denklem ve kilit kavramları öne çıkaran semantik arama
+    # Formül, denklem ve kilit kavramları öne çıkaran semantik arama (Gemini Embedding çökerse scroll yedeği)
     search_query = "temel formüller denklemler tanımlar teoremler bağıntılar hesaplama kurallar özet"
-    query_vector = get_embeddings([search_query])[0]
-    
     search_results = []
-    try:
-        search_results = qdrant_client.query_points(
-            collection_name=COLLECTION_NAME,
-            query=query_vector,
-            query_filter=course_filter,
-            limit=16
-        ).points
-    except Exception as e:
-        print(f"[WARN] CheatSheet arama: {e}", flush=True)
+    if not _is_gemini_disabled():
+        try:
+            query_vector = get_embeddings([search_query], max_retries=1)[0]
+            search_results = qdrant_client.query_points(
+                collection_name=COLLECTION_NAME,
+                query=query_vector,
+                query_filter=course_filter,
+                limit=16
+            ).points
+        except Exception as e:
+            print(f"[WARN] CheatSheet arama: {e}", flush=True)
 
     if not search_results:
         scroll_result, _ = qdrant_client.scroll(
@@ -1944,7 +2311,12 @@ Aşağıdaki ders notlarını incele ve öğrencinin sınavdan hemen önce tek b
             contents=prompt
         )
 
-    response = await call_gemini_with_fallback(_call_gemini_cheatsheet, "CheatSheet", per_model_timeout=30.0)
+    response = await call_gemini_with_fallback(
+        _call_gemini_cheatsheet,
+        "CheatSheet",
+        per_model_timeout=30.0,
+        fallback_prompt=prompt,
+    )
 
     return CheatSheetResponse(
         course_name=course_title,
@@ -2010,9 +2382,9 @@ async def generate_mindmap(
     # 2.2 İçerik seçimi:
     # - focus varsa: focus metniyle similarity search yap, top 15-20 chunk al.
     # - focus yoksa: Qdrant'tan dersin chunk'larını sayfalara dağılacak şekilde örnekle (tüm dökümanı kapsasın, 30-40 chunk).
-    if focus:
+    if focus and not _is_gemini_disabled():
         try:
-            focus_vector = get_embeddings([focus])[0]
+            focus_vector = get_embeddings([focus], max_retries=1)[0]
             search_res = qdrant_client.query_points(
                 collection_name=COLLECTION_NAME,
                 query=focus_vector,
@@ -2022,6 +2394,8 @@ async def generate_mindmap(
             sampled_points = search_res
         except Exception as e:
             print(f"[WARN] Mindmap focus search hatası: {e}", flush=True)
+    elif focus:
+        sampled_points = _fallback_keyword_search(focus, course_filter, limit=20)
 
     if not sampled_points:
         all_chunks = []
@@ -2110,9 +2484,9 @@ Ağaç yapısı kuralları:
 {context_text}
 """
 
-    # 5. Model çağrısı & Hata Yönetimi (Timeout + devre kesici + çoklu key rotasyonu)
+    # 5. Model çağrısı & Hata Yönetimi (Timeout + devre kesici + çoklu key rotasyonu + Groq/OpenRouter yedeği)
     def _call_gemini_mindmap(model_name: str, active_client: genai.Client):
-        resp = active_client.models.generate_content(
+        return active_client.models.generate_content(
             model=model_name,
             contents=user_prompt,
             config=types.GenerateContentConfig(
@@ -2122,12 +2496,19 @@ Ağaç yapısı kuralları:
                 temperature=0.2,
             ),
         )
-        raw_text = (resp.text or "").strip()
-        parsed_json = json.loads(raw_text)
-        validated_obj = MindMapResponse.model_validate(parsed_json)
-        return validated_obj.model_dump()
 
-    mindmap_data = await call_gemini_with_fallback(_call_gemini_mindmap, "Mindmap", per_model_timeout=28.0)
+    mindmap_resp = await call_gemini_with_fallback(
+        _call_gemini_mindmap,
+        "Mindmap",
+        per_model_timeout=28.0,
+        fallback_prompt=user_prompt,
+        system_instruction=system_prompt,
+        response_schema=MindMapResponse,
+        temperature=0.2,
+    )
+    raw_text = _extract_json_text(mindmap_resp.text or "")
+    parsed_json = json.loads(raw_text)
+    mindmap_data = MindMapResponse.model_validate(parsed_json).model_dump()
 
     # 6. Sayfa Doğrulama (Hallucination Guard): Bağlamda olmayan sayfaları null yap
     def _sanitize_node(node: dict):
