@@ -1700,22 +1700,37 @@
                     </div>
                 </div>
 
+                <!-- Kart Gezinme Çubuğu -->
+                <div class="flex items-center justify-between gap-2 pt-1">
+                    <button type="button" id="fcPrevBtn" onclick="prevCard()"
+                        class="px-3 py-1.5 rounded-xl bg-surface border border-border hover:bg-surface-2 text-text-muted hover:text-text text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+                        <i data-lucide="chevron-left" class="w-3.5 h-3.5"></i>
+                        <span>Önceki</span>
+                    </button>
+                    <span id="fcNavCounter" class="text-xs font-medium text-text-muted tabular-nums">0 / 0</span>
+                    <button type="button" id="fcNextBtn" onclick="nextCard()"
+                        class="px-3 py-1.5 rounded-xl bg-surface border border-border hover:bg-surface-2 text-text-muted hover:text-text text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+                        <span>Sonraki</span>
+                        <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
+                    </button>
+                </div>
+
                 <!-- Kart Altı Gezinme ve Puanlama Butonları -->
-                <div class="grid grid-cols-4 gap-2 pt-2">
-                    <button onclick="handleSelfEval(1)"
-                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-rose-500/30 hover:bg-rose-950/30 text-rose-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm">
+                <div class="grid grid-cols-4 gap-2 pt-1">
+                    <button type="button" onclick="rateFlashcard(1)"
+                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-rose-500/30 hover:bg-rose-950/30 text-rose-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm cursor-pointer">
                         <span>Tekrar (1)</span>
                     </button>
-                    <button onclick="handleSelfEval(2)"
-                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-amber-500/30 hover:bg-amber-950/30 text-amber-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm">
+                    <button type="button" onclick="rateFlashcard(2)"
+                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-amber-500/30 hover:bg-amber-950/30 text-amber-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm cursor-pointer">
                         <span>Zor (2)</span>
                     </button>
-                    <button onclick="handleSelfEval(3)"
-                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-blue-500/30 hover:bg-blue-950/30 text-blue-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm">
+                    <button type="button" onclick="rateFlashcard(3)"
+                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-blue-500/30 hover:bg-blue-950/30 text-blue-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm cursor-pointer">
                         <span>İyi (3)</span>
                     </button>
-                    <button onclick="handleSelfEval(4)"
-                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-emerald-500/30 hover:bg-emerald-950/30 text-emerald-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm">
+                    <button type="button" onclick="rateFlashcard(4)"
+                        class="py-2.5 px-3 rounded-xl bg-zinc-900 border border-emerald-500/30 hover:bg-emerald-950/30 text-emerald-300 font-semibold text-xs flex flex-col items-center gap-0.5 transition shadow-sm cursor-pointer">
                         <span>Kolay (4)</span>
                     </button>
                 </div>
@@ -7491,8 +7506,14 @@
             }
         }
 
+        let fcRenderTimer = null;
+
         function displayCurrentCard() {
-            if (!Array.isArray(generatedCards) || generatedCards.length === 0) return;
+            if (!Array.isArray(generatedCards) || generatedCards.length === 0) {
+                const counter = document.getElementById('fcNavCounter');
+                if (counter) counter.textContent = '0 / 0';
+                return;
+            }
             if (currentCardIndex < 0 || currentCardIndex >= generatedCards.length) currentCardIndex = 0;
             const card = generatedCards[currentCardIndex];
             if (!card) return;
@@ -7500,7 +7521,11 @@
             const inner = document.getElementById('flashcardInner');
             if (inner) inner.classList.remove('rotate-y-180');
 
-            setTimeout(() => {
+            const counter = document.getElementById('fcNavCounter');
+            if (counter) counter.textContent = `${currentCardIndex + 1} / ${generatedCards.length}`;
+
+            if (fcRenderTimer) clearTimeout(fcRenderTimer);
+            fcRenderTimer = setTimeout(() => {
                 const fcBadge = document.getElementById('fcBadge');
                 if (fcBadge) fcBadge.textContent = `Kart ${currentCardIndex + 1} / ${generatedCards.length} • ${currentCourse || 'Genel'}`;
 
@@ -7521,13 +7546,43 @@
         }
 
         function flipCard() {
-            document.getElementById('flashcardInner').classList.toggle('rotate-y-180');
+            const inner = document.getElementById('flashcardInner');
+            if (inner) inner.classList.toggle('rotate-y-180');
         }
 
-        function nextCard(learned) {
-            if (generatedCards.length === 0) return;
+        function nextCard() {
+            if (!Array.isArray(generatedCards) || generatedCards.length === 0) return;
             currentCardIndex = (currentCardIndex + 1) % generatedCards.length;
             displayCurrentCard();
+        }
+
+        function prevCard() {
+            if (!Array.isArray(generatedCards) || generatedCards.length === 0) return;
+            currentCardIndex = (currentCardIndex - 1 + generatedCards.length) % generatedCards.length;
+            displayCurrentCard();
+        }
+
+        function rateFlashcard(rating) {
+            if (!Array.isArray(generatedCards) || generatedCards.length === 0) {
+                if (typeof showToast === 'function') showToast('Önce kart üretin.', 'info', 2500);
+                return;
+            }
+            const score = Math.min(4, Math.max(1, Number(rating) || 3));
+            const labels = {
+                1: 'Tekrar (1) olarak işaretlendi',
+                2: 'Zor (2) olarak işaretlendi',
+                3: 'İyi (3) olarak işaretlendi',
+                4: 'Kolay (4) olarak işaretlendi'
+            };
+            const card = generatedCards[currentCardIndex];
+            if (card) {
+                card.rating = score;
+                card.lastReviewed = Date.now();
+            }
+            if (typeof showToast === 'function') {
+                showToast(labels[score], score === 1 ? 'warning' : 'success', 1500);
+            }
+            nextCard();
         }
 
         // -------------------------------------------------------------
@@ -8058,21 +8113,25 @@
             });
         }
 
-        // Flashcards için PC Klavye Kısayolları (Boşluk = Kartı Çevir, Sağ/Sol Ok = İlerle)
+        // Flashcards için PC Klavye Kısayolları (Boşluk = Çevir, Sağ/Sol Ok = İleri/Geri, 1-4 = Puanla)
         window.addEventListener('keydown', (e) => {
             const fcTab = document.getElementById('tab-flashcards');
             if (!fcTab || fcTab.classList.contains('hidden')) return;
-            if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+            if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
 
             if (e.code === 'Space') {
                 e.preventDefault();
                 flipCard();
             } else if (e.code === 'ArrowRight') {
                 e.preventDefault();
-                nextCard(true);
+                nextCard();
             } else if (e.code === 'ArrowLeft') {
                 e.preventDefault();
-                nextCard(false);
+                prevCard();
+            } else if (['1', '2', '3', '4'].includes(e.key)) {
+                e.preventDefault();
+                rateFlashcard(Number(e.key));
             }
         });
 
@@ -8088,8 +8147,8 @@
                 touchEndX = e.changedTouches[0].screenX;
                 const diff = touchEndX - touchStartX;
                 if (Math.abs(diff) > 50) {
-                    if (diff < 0) nextCard(true);
-                    else nextCard(false);
+                    if (diff < 0) nextCard();
+                    else prevCard();
                 }
             }, { passive: true });
         }
