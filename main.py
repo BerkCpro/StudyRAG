@@ -1495,31 +1495,37 @@ def _is_gemini_disabled() -> bool:
     return os.getenv("DISABLE_GEMINI", "").strip().lower() in ("1", "true", "yes")
 
 
-def _get_fallback_provider_candidates() -> list[tuple[str, str, str, str]]:
-    """GROQ_API_KEY, OPENROUTER_API_KEY veya özel OpenAI-uyumlu FALLBACK_API_* değişkenlerinden yedek aday listesi döner."""
+def _get_fallback_provider_candidates(prefer_vision: bool = False) -> list[tuple[str, str, str, str]]:
+    """GROQ_API_KEY, OPENROUTER_API_KEY veya özel OpenAI-uyumlu FALLBACK_API_* değişkenlerinden yedek aday listesi döner.
+    prefer_vision=True (görselli soru) ise OpenRouter öne alınır; metin sorularında hız ve kota için Groq öne alınır.
+    """
     candidates: list[tuple[str, str, str, str]] = []
     now = time.monotonic()
-    all_candidates: list[tuple[str, str, str, str]] = []
+    groq_items: list[tuple[str, str, str, str]] = []
+    or_items: list[tuple[str, str, str, str]] = []
+    custom_items: list[tuple[str, str, str, str]] = []
 
     groq_keys = [k.strip() for k in os.getenv("GROQ_API_KEY", "").split(",") if k.strip()]
     groq_custom = os.getenv("GROQ_MODEL", "").strip()
     groq_models = [groq_custom] if groq_custom else ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]
     for gk in groq_keys:
         for gm in groq_models:
-            all_candidates.append(("Groq", "https://api.groq.com/openai/v1/chat/completions", gk, gm))
+            groq_items.append(("Groq", "https://api.groq.com/openai/v1/chat/completions", gk, gm))
 
     or_keys = [k.strip() for k in os.getenv("OPENROUTER_API_KEY", "").split(",") if k.strip()]
     or_custom = os.getenv("OPENROUTER_MODEL", "").strip()
     or_models = [or_custom] if or_custom else ["openrouter/free", "google/gemma-4-31b-it:free"]
     for ok in or_keys:
         for om in or_models:
-            all_candidates.append(("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", ok, om))
+            or_items.append(("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", ok, om))
 
     fb_url = os.getenv("FALLBACK_API_URL", "").strip()
     fb_key = os.getenv("FALLBACK_API_KEY", "").strip()
     fb_model = os.getenv("FALLBACK_MODEL", "").strip()
     if fb_url and fb_key and fb_model:
-        all_candidates.append(("Custom", fb_url, fb_key, fb_model))
+        custom_items.append(("Custom", fb_url, fb_key, fb_model))
+
+    all_candidates = (or_items + custom_items + groq_items) if prefer_vision else (groq_items + or_items + custom_items)
 
     for item in all_candidates:
         if _ext_cooldown_until.get((item[0], item[3]), 0.0) <= now:
@@ -1805,7 +1811,7 @@ async def call_gemini_with_fallback(
 
     # Harici OpenAI-uyumlu yedek sağlayıcılar (GROQ_API_KEY / OPENROUTER_API_KEY / FALLBACK_API_*)
     if fallback_prompt:
-        ext_candidates = _get_fallback_provider_candidates()
+        ext_candidates = _get_fallback_provider_candidates(prefer_vision=bool(image_base64 and image_base64.strip()))
         for provider_name, url, api_key, model_name in ext_candidates:
             try:
                 logger.info(f"[{label}] Harici yedek sağlayıcı deneniyor: {provider_name} ({model_name})")
@@ -1870,9 +1876,9 @@ async def chat_stream_with_pdf(request: ChatRequest):
         # 2. İlk olarak kaynakları gönder
         yield f"data: {json.dumps({'sources': [s.model_dump() for s in sources]})}\n\n"
 
-        # 3. Gemini akışını event loop'u bloklamadan thread + queue ile ilet (gerekirse Groq/OpenRouter yedek akışı)
+        # 3. Gemini akışını event loop'u bloklamadan thread + queue ile ilet (gerekirse OpenRouter/Groq yedek akışı)
         candidates = _get_model_key_candidates()
-        ext_candidates = _get_fallback_provider_candidates()
+        ext_candidates = _get_fallback_provider_candidates(prefer_vision=bool(request.image_base64 and request.image_base64.strip()))
         if not candidates and not ext_candidates:
             yield f"data: {json.dumps({'error': 'Tanımlı API anahtarı bulunamadı (GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY).', 'is_stream_interrupted': False})}\n\n"
             yield f"data: {json.dumps({'done': True})}\n\n"
